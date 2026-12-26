@@ -1,0 +1,151 @@
+name: S32 public observer v2
+run-name: s32-v2 phase=${{ inputs.phase }} challenge=${{ inputs.challenge }} dry=${{ inputs.dry_run_id }} retry=${{ inputs.retry_of }}
+on:
+  workflow_dispatch:
+    inputs:
+      phase:
+        type: choice
+        options: [dry, live]
+        default: dry
+        required: true
+      challenge:
+        type: string
+        required: true
+      reviewed_sha:
+        type: string
+        required: true
+      freeze_json:
+        type: string
+        required: true
+      freeze_sha:
+        type: string
+        required: true
+      dry_run_id:
+        type: string
+        required: false
+      retry_of:
+        type: string
+        required: false
+permissions:
+  contents: read
+  actions: read
+  id-token: write
+  attestations: write
+concurrency:
+  group: s32-v2-public
+  cancel-in-progress: false
+jobs:
+  observe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      S32_PHASE: ${{ inputs.phase }}
+      S32_CHALLENGE: ${{ inputs.challenge }}
+      S32_REVIEWED_SHA: ${{ inputs.reviewed_sha }}
+      S32_FREEZE_SHA: ${{ inputs.freeze_sha }}
+      S32_DRY: ${{ inputs.dry_run_id }}
+      S32_RETRY: ${{ inputs.retry_of }}
+      S32_VISIBILITY: ${{ github.event.repository.visibility }}
+      S32_OWNER: ${{ github.repository_owner }}
+    steps:
+      - name: Initialize evidence
+        run: |
+          set -euo pipefail
+          S32_OUT="$RUNNER_TEMP/s32-capture"
+          mkdir "$S32_OUT"
+          echo "S32_OUT=$S32_OUT" >>"$GITHUB_ENV"
+          printf '%s\n' "$GITHUB_RUN_ID/$GITHUB_RUN_ATTEMPT $GITHUB_SHA $S32_PHASE" >"$S32_OUT/runner-start.txt"
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 1
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22.15.0'
+      - name: Context and prior runs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          S32_FREEZE_JSON: ${{ inputs.freeze_json }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(node -v)" = v22.15.0
+          test "$(sha256sum "$(command -v node)" | cut -d' ' -f1)" = c43f3f73f6917481d2364daf7b7bf8c4fc4a7643580b4626f13f003131ec8716
+          printf %s "$S32_FREEZE_JSON" >"$S32_OUT/run-freeze.json"
+          test "$(sha256sum "$S32_OUT/run-freeze.json" | cut -d' ' -f1)" = "$S32_FREEZE_SHA"
+          node s32/gate.mjs
+      - name: Common preflight no compilation
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.89.0 --profile minimal --target wasm32-wasip1 --no-self-update >"$S32_OUT/toolchain.stdout" 2>"$S32_OUT/toolchain.stderr"
+          node s32/collect.mjs preflight
+      - name: Dry metadata only
+        if: ${{ success() && inputs.phase == 'dry' }}
+        run: node s32/collect.mjs dry
+      - name: Attest dry witness
+        id: dry_proof
+        if: ${{ success() && inputs.phase == 'dry' }}
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
+        with:
+          subject-path: ${{ runner.temp }}/s32-capture/dry-capture.json
+          predicate-type: 'urn:evo:s32:public-dry:v2'
+          predicate: '{"kind":"metadata-only","wasmProduced":0,"executions":0,"scoreCalls":0}'
+      - name: Preserve dry bundle
+        if: ${{ success() && inputs.phase == 'dry' }}
+        env:
+          BUNDLE: ${{ steps.dry_proof.outputs.bundle-path }}
+        run: |
+          set -euo pipefail
+          test -s "$BUNDLE"
+          cp -- "$BUNDLE" "$S32_OUT/dry-attestation.json"
+      - name: Compile real once and observe
+        if: ${{ success() && inputs.phase == 'live' }}
+        run: node s32/collect.mjs live
+      - name: Attest real capture
+        id: real_proof
+        if: ${{ success() && inputs.phase == 'live' }}
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
+        with:
+          subject-path: ${{ runner.temp }}/s32-capture/capture.json
+          predicate-type: 'urn:evo:s32:public-observation:v2'
+          predicate: '{"kind":"public-raw-observation","scoreCalls":0}'
+      - name: Preserve real bundle
+        if: ${{ success() && inputs.phase == 'live' }}
+        env:
+          BUNDLE: ${{ steps.real_proof.outputs.bundle-path }}
+        run: |
+          set -euo pipefail
+          test -s "$BUNDLE"
+          cp -- "$BUNDLE" "$S32_OUT/attestation.json"
+      - name: Record stop or terminal state
+        id: terminal
+        if: ${{ always() }}
+        env:
+          S32_JOB_STATUS: ${{ job.status }}
+        run: |
+          set -euo pipefail
+          if [ -d "$S32_OUT" ] && [ -f s32/collect.mjs ]; then
+            node s32/collect.mjs terminal
+          fi
+      - name: Attest available terminal
+        id: stop_proof
+        if: ${{ always() && steps.terminal.outcome == 'success' && hashFiles('s32/collect.mjs') != '' }}
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
+        with:
+          subject-path: ${{ runner.temp }}/s32-capture/terminal.json
+          predicate-type: 'urn:evo:s32:public-terminal:v2'
+          predicate: '{"kind":"terminal-or-stop","scoreCalls":0}'
+      - name: Preserve terminal bundle
+        if: ${{ always() && steps.stop_proof.outcome == 'success' }}
+        env:
+          BUNDLE: ${{ steps.stop_proof.outputs.bundle-path }}
+        run: cp -- "$BUNDLE" "$S32_OUT/terminal-attestation.json"
+      - name: Export traces even on stop
+        if: ${{ always() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: s32-v2-${{ inputs.phase }}-${{ github.run_id }}-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/s32-capture/
+          if-no-files-found: error
+          retention-days: 30
